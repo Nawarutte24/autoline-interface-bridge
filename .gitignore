@@ -1,0 +1,66 @@
+# ==========================================
+# Byte-compiled / optimized / cache files
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.cpython-*
+
+# ==========================================
+# Virtual Environments
+# ==========================================
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# ==========================================
+# Streamlit & Local App Configs
+# ==========================================
+.streamlit/secrets.toml
+.streamlit/credentials.toml
+
+# ==========================================
+# Testing & Code Analysis
+# ==========================================
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+
+# ==========================================
+# Business Data, Uploads & Temporary Outputs
+# (ป้องกันข้อมูลธุรกรรมจริงและไฟล์ชั่วคราวขึ้น GitHub)
+# ==========================================
+*.xlsx
+*.xls
+*.csv
+*.zip
+*.log
+*.jsonl
+*.tmp
+
+# ยกเว้นไฟล์ Template เริ่มต้นของระบบ
+!data/master_data_template.xlsx
+!data/output_template.xlsx
+
+# ยกเว้นเอกสารคู่มือและรายงานทางการใน docs/
+!docs/*.docx
+!docs/*.doc
+!docs/*.pdf
+
+# ==========================================
+# Operating System & IDE Files
+# ==========================================
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+*.lnk
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
