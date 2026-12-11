@@ -3123,6 +3123,26 @@ def get_download_log_kwargs(module_key, rows_list, batch_token):
     }
 
 
+def auto_commit_to_history_if_enabled(module_key, rec_result, batch_token):
+    """Automatically persists newly processed kept_records once per batch_token when dedup_auto_save is ON."""
+    if not (st.session_state.get("dedup_enabled", True) and st.session_state.get("dedup_auto_save", True)):
+        return 0
+    if not rec_result or rec_result.get("kept_count", 0) <= 0:
+        return 0
+    auto_key = f"dedup_auto_committed_{module_key}"
+    if st.session_state.get(auto_key) == batch_token:
+        return 0
+    saved = HISTORY_STORE.upsert_records(
+        module_key, rec_result["kept_records"], source="auto_process", batch_token=batch_token
+    )
+    st.session_state[auto_key] = batch_token
+    if saved > 0:
+        st.info(
+            f"💾 บันทึกบิลใหม่/คีย์ย้อนหลังรอบนี้ ({saved:,} ฉบับ) เข้า History Log ({HISTORY_STORE.backend_label}) ให้อัตโนมัติแล้ว"
+        )
+    return saved
+
+
 def render_dedup_controls(module_key, module_title):
     """Renders per-module optional previous file uploader + History Log manager when dedup toggle is ON."""
     if not st.session_state.get("dedup_enabled", True):
@@ -3294,10 +3314,10 @@ with st.container(border=True):
     with tg_c2:
         if st.session_state.get("dedup_enabled", True):
             st.toggle(
-                "💾 บันทึกเข้า History Log อัตโนมัติเมื่อกดดาวน์โหลดไฟล์",
+                "💾 บันทึกเข้า History Log อัตโนมัติทันทีหลังประมวลผล",
                 value=True,
                 key="dedup_auto_save",
-                help="เมื่อเปิด ระบบจะจดจำ invoice_number + ยอดเงินของไฟล์ที่กดดาวน์โหลดลง History Log ให้อัตโนมัติ",
+                help="เมื่อเปิด ระบบจะจดจำ invoice_number + ยอดเงินของบิลใหม่เข้า History Log อัตโนมัติทันทีหลังอัปโหลด/แปลงข้อมูล (และตอนกดดาวน์โหลด) โดยยังให้คุณดาวน์โหลดไฟล์ทุกสาขาในรอบนี้ได้ครบ",
             )
     with tg_c3:
         if st.session_state.get("dedup_enabled", True):
@@ -3370,6 +3390,7 @@ with tab_aftersales:
                     
                 st.success("✅ แปลงข้อมูลสำเร็จเรียบร้อย!")
                 if svc_rec_result is not None:
+                    auto_commit_to_history_if_enabled("service", svc_rec_result, svc_batch_token)
                     render_reconcile_audit_panel("service", svc_rec_result, now_str, svc_batch_token)
                 
                 # KPI Dashboard
@@ -3654,6 +3675,7 @@ with tab_aftersales:
                         
                         st.success(f"✅ แปลงข้อมูลขายอะไหล่สำเร็จเรียบร้อย! พบเอกสารที่จะ Export {stats_parts['total_documents']:,} ฉบับ")
                         if parts_rec_result is not None:
+                            auto_commit_to_history_if_enabled("parts", parts_rec_result, parts_batch_token)
                             render_reconcile_audit_panel("parts", parts_rec_result, now_p_str, parts_batch_token)
                         
                         # KPI Dashboard
@@ -4158,6 +4180,7 @@ with tab_sales:
                 
             st.success("✅ ประมวลผลข้อมูลฝ่ายขายสำเร็จเรียบร้อย!")
             if sales_rec_result is not None:
+                auto_commit_to_history_if_enabled("sales", sales_rec_result, sales_batch_token)
                 render_reconcile_audit_panel("sales", sales_rec_result, now_str, sales_batch_token)
             
             # -----------------------------------------------------------------
