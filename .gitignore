@@ -41,6 +41,8 @@ htmlcov/
 *.log
 *.jsonl
 *.tmp
+*.db
+*.db-journal
 
 # ยกเว้นไฟล์ Template เริ่มต้นของระบบ
 !data/master_data_template.xlsx

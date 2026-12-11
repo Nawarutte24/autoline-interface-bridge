@@ -8,6 +8,16 @@ import datetime
 import re
 from io import BytesIO
 from collections import defaultdict
+from src.dedup_manager import (
+    ExportHistoryStore,
+    compute_upload_signature,
+    extract_invoice_records,
+    generate_reconcile_excel,
+    parse_previous_autoline_files,
+    recompute_aftersales_stats_and_preview,
+    recompute_sales_stats_and_preview,
+    run_dedup_and_reconcile,
+)
 
 # =============================================================================
 # 1. FIXED RULES & CONFIGURATION (DEALERPRO -> AUTOLINE)
@@ -3062,10 +3072,244 @@ st.markdown("""
 
 base_dir = os.path.dirname(__file__)
 template_path = os.path.join(base_dir, "data", "output_template.xlsx")
+history_db_path = os.path.join(base_dir, "data", "export_history.db")
+
+
+def _resolve_database_url():
+    env_url = os.environ.get("DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        sec_url = st.secrets.get("DATABASE_URL", "")
+        if sec_url:
+            return str(sec_url).strip()
+    except Exception:
+        pass
+    return None
+
+
+HISTORY_STORE = ExportHistoryStore(history_db_path, database_url=_resolve_database_url())
+
+
+def get_module_batch_token(module_key, *uploaded_objs):
+    sig = compute_upload_signature(*uploaded_objs)
+    sig_key = f"dedup_sig_{module_key}"
+    tok_key = f"dedup_tok_{module_key}"
+    if st.session_state.get(sig_key) != sig:
+        st.session_state[sig_key] = sig
+        st.session_state[tok_key] = f"{sig}_{datetime.datetime.now().strftime('%H%M%S%f')}"
+    return st.session_state[tok_key]
+
+
+def _save_downloaded_rows_cb(module_key, records, batch_token):
+    if not records:
+        return
+    saved = HISTORY_STORE.upsert_records(module_key, records, source="download", batch_token=batch_token)
+    st.session_state[f"dedup_flash_{module_key}"] = (
+        f"✅ บันทึกเลขที่เอกสาร + ยอดเงิน จำนวน {saved:,} ฉบับ ลง History Log แล้ว "
+        f"(การอัปโหลดรอบใหม่ถัดไปจะตัดบิลเหล่านี้ออกให้อัตโนมัติ)"
+    )
+
+
+def get_download_log_kwargs(module_key, rows_list, batch_token):
+    if not (st.session_state.get("dedup_enabled", True) and st.session_state.get("dedup_auto_save", True)):
+        return {}
+    recs = extract_invoice_records(rows_list)
+    if not recs:
+        return {}
+    return {
+        "on_click": _save_downloaded_rows_cb,
+        "args": (module_key, recs, batch_token),
+    }
+
+
+def render_dedup_controls(module_key, module_title):
+    """Renders per-module optional previous file uploader + History Log manager when dedup toggle is ON."""
+    if not st.session_state.get("dedup_enabled", True):
+        return None, False
+
+    flash_msg = st.session_state.pop(f"dedup_flash_{module_key}", None)
+    if flash_msg:
+        st.success(flash_msg)
+
+    counts = HISTORY_STORE.get_counts_by_module()
+    mod_count = counts.get(module_key, 0)
+
+    with st.expander(
+        f"🗂️ ระบบเช็กเอกสารซ้ำ & Delta Export — {module_title} (ใน History Log: {mod_count:,} ฉบับ)",
+        expanded=False,
+    ):
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            prev_files = st.file_uploader(
+                "แนบไฟล์ที่เคย Export / Import เข้า Autoline แล้ว (ไม่บังคับ - เลือกได้หลายไฟล์ .xlsx / .csv / .zip)",
+                type=["xlsx", "xlsm", "csv", "zip"],
+                accept_multiple_files=True,
+                key=f"prev_files_{module_key}",
+                help="ใช้ร่วมกับ History Log: ระบบจะเทียบเลขที่เอกสาร + ยอดเงิน จากทั้ง History Log และไฟล์ที่แนบนี้",
+            )
+            if prev_files:
+                if st.button(
+                    f"📥 นำเข้าไฟล์ที่แนบ ({len(prev_files)} ไฟล์) ลง History Log ถาวร",
+                    key=f"imp_prev_log_{module_key}",
+                    use_container_width=True,
+                ):
+                    parsed_prev = parse_previous_autoline_files(prev_files)
+                    cnt = HISTORY_STORE.upsert_records(
+                        module_key,
+                        list(parsed_prev.values()),
+                        source="imported_xlsx",
+                        batch_token=None,
+                    )
+                    st.success(f"✅ นำเข้า {cnt:,} รายการลง History Log หมวด {module_title} แล้ว")
+                    st.rerun()
+
+        with c2:
+            inc_changed = st.checkbox(
+                '⚠️ รวมบิลที่ "เลขซ้ำแต่ยอดเงินเปลี่ยน" ลงในไฟล์ Export',
+                value=False,
+                key=f"inc_changed_{module_key}",
+                help="ถ้าปิดไว้ ระบบจะพักบิลที่ยอดไม่ตรงกับรอบก่อนให้ตรวจสอบก่อน ไม่ส่งออกซ้ำโดยพลการ",
+            )
+            hist_df = HISTORY_STORE.get_module_df(module_key)
+            col_h1, col_h2 = st.columns(2)
+            with col_h1:
+                if not hist_df.empty:
+                    h_buf = BytesIO()
+                    with pd.ExcelWriter(h_buf, engine="openpyxl") as writer:
+                        hist_df.to_excel(writer, index=False, sheet_name="History_Log")
+                    h_buf.seek(0)
+                    st.download_button(
+                        label=f"📤 Export Log ({len(hist_df):,})",
+                        data=h_buf,
+                        file_name=f"History_Log_{module_key}_{datetime.datetime.now().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key=f"dl_hist_{module_key}",
+                        use_container_width=True,
+                    )
+                else:
+                    st.button("📤 Log ว่าง", disabled=True, key=f"dis_hist_{module_key}", use_container_width=True)
+            with col_h2:
+                confirm_clr = st.checkbox("ยืนยันล้าง Log", key=f"cfm_clr_{module_key}")
+                if st.button("🗑️ ล้าง Log หมวดนี้", disabled=not confirm_clr, key=f"clr_hist_{module_key}", use_container_width=True):
+                    HISTORY_STORE.clear_module(module_key)
+                    st.success(f"ล้าง History Log หมวด {module_title} แล้ว")
+                    st.rerun()
+
+        if not hist_df.empty:
+            with st.expander(f"📋 ดูรายการใน History Log ล่าสุด ({len(hist_df):,} รายการ)", expanded=False):
+                st.dataframe(hist_df.head(500), use_container_width=True, height=220)
+
+    return prev_files, inc_changed
+
+
+def render_reconcile_audit_panel(module_key, rec_result, now_str, batch_token):
+    """Renders Reconcile summary metrics, audit tables, and manual Confirm-to-Log action."""
+    if not st.session_state.get("dedup_enabled", True) or rec_result is None:
+        return
+
+    st.markdown("### 🔄 สรุปผลเช็กเอกสารซ้ำ & Reconcile (ก่อน Export)")
+    rc1, rc2, rc3, rc4, rc5 = st.columns(5)
+    rc1.metric("เอกสารต้นทางรอบนี้", f"{rec_result['total_input_docs']:,} ฉบับ")
+    rc2.metric("ใหม่ / ค้าง Export รอบนี้", f"{rec_result['kept_count']:,} ฉบับ")
+    rc3.metric("ตัดออก (เคยเข้าแล้ว)", f"{rec_result['skipped_count']:,} ฉบับ")
+    rc4.metric("เลขซ้ำแต่ยอดเงินเปลี่ยน", f"{rec_result['changed_count']:,} ฉบับ")
+    rc5.metric("ซ้ำภายในไฟล์เดียว", f"{rec_result['in_file_dup_count']:,} ฉบับ")
+
+    if rec_result["changed_count"] > 0:
+        st.warning(
+            f"⚠️ พบเอกสารที่เคยมีใน History Log/ไฟล์เดิม แต่ **ยอดเงินไม่ตรงกัน {rec_result['changed_count']:,} ฉบับ** "
+            f"(กรุณาตรวจสอบที่แท็บ `⚠️ ยอดเงินเปลี่ยน` ด้านล่าง)"
+        )
+
+    act_c1, act_c2, act_c3 = st.columns([2, 2, 1])
+    with act_c1:
+        if rec_result["kept_count"] > 0:
+            if st.button(
+                f"💾 ยืนยันและบันทึกบิลใหม่รอบนี้ ({rec_result['kept_count']:,} ฉบับ) เข้า History Log",
+                key=f"btn_commit_log_{module_key}",
+                use_container_width=True,
+                type="primary",
+            ):
+                saved = HISTORY_STORE.upsert_records(
+                    module_key, rec_result["kept_records"], source="manual_confirm", batch_token=batch_token
+                )
+                # Rotate batch_token so immediately re-evaluated as already-exported
+                st.session_state[f"dedup_tok_{module_key}"] = f"committed_{datetime.datetime.now().strftime('%H%M%S%f')}"
+                st.session_state[f"dedup_flash_{module_key}"] = (
+                    f"✅ บันทึก {saved:,} ฉบับลง History Log เรียบร้อย และตัดออกจากคิว Export แล้ว"
+                )
+                st.rerun()
+        else:
+            st.info("🎉 เอกสารทั้งหมดในรอบนี้ถูกตัดออกครบแล้ว (ไม่มีรายการใหม่ค้าง Export)")
+
+    with act_c2:
+        rec_excel = generate_reconcile_excel(rec_result)
+        st.download_button(
+            label="📥 ดาวน์โหลดรายงาน Reconcile (.xlsx)",
+            data=rec_excel,
+            file_name=f"Reconcile_{module_key}_{now_str}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"dl_reconcile_{module_key}",
+            use_container_width=True,
+        )
+
+    with act_c3:
+        if st.button("🔄 Re-check Log", key=f"recheck_{module_key}", use_container_width=True, help="รีเฟรชการเทียบกับ History Log ล่าสุด"):
+            st.session_state[f"dedup_tok_{module_key}"] = f"recheck_{datetime.datetime.now().strftime('%H%M%S%f')}"
+            st.rerun()
+
+    if rec_result["skipped_count"] > 0 or rec_result["changed_count"] > 0 or rec_result["in_file_dup_count"] > 0:
+        with st.expander("🔍 ดูตารางแยกตามสถานะ (ตัดออกแล้ว / ยอดเงินเปลี่ยน / ใหม่ / ซ้ำในไฟล์)", expanded=(rec_result["changed_count"] > 0)):
+            rt_new, rt_skip, rt_chg, rt_dup = st.tabs([
+                f"✅ เตรียม Export ({rec_result['kept_count']:,})",
+                f"⏭️ ตัดออกแล้ว ({rec_result['skipped_count']:,})",
+                f"⚠️ ยอดเงินเปลี่ยน ({rec_result['changed_count']:,})",
+                f"♻️ ซ้ำในไฟล์ ({rec_result['in_file_dup_count']:,})",
+            ])
+            with rt_new:
+                st.dataframe(rec_result["new_df"], use_container_width=True, height=240)
+            with rt_skip:
+                st.dataframe(rec_result["skipped_df"], use_container_width=True, height=240)
+            with rt_chg:
+                st.dataframe(rec_result["changed_df"], use_container_width=True, height=240)
+            with rt_dup:
+                st.dataframe(rec_result["in_file_dup_df"], use_container_width=True, height=240)
+
 
 # Main Header
 st.markdown('<div class="main-header">🚗 Autoline Interface Bridge</div>', unsafe_allow_html=True)
 st.markdown('<div class="sub-header">ระบบแปลงข้อมูลบัญชีและภาษีเข้าสู่แบบฟอร์ม Autoline AR/AP Journal Import (รองรับทั้งฝ่ายบริการ Aftersales และ ฝ่ายขาย Vehicle Sales)</div>', unsafe_allow_html=True)
+
+# Global Toggle Feature Bar
+with st.container(border=True):
+    tg_c1, tg_c2, tg_c3 = st.columns([2.2, 2.0, 1.8])
+    with tg_c1:
+        st.toggle(
+            "🔄 เปิดระบบกันเลขเอกสารซ้ำ & Delta Export (History Log + เทียบไฟล์เดิม)",
+            value=True,
+            key="dedup_enabled",
+            help="เปิดเพื่อตรวจจับเลขที่เอกสาร + ยอดเงินซ้ำ และตัดบิลที่เคย Export/Import แล้วออกอัตโนมัติ (ปิดได้ทุกเมื่อเพื่อกลับสู่โหมดเดิม)",
+        )
+    with tg_c2:
+        if st.session_state.get("dedup_enabled", True):
+            st.toggle(
+                "💾 บันทึกเข้า History Log อัตโนมัติเมื่อกดดาวน์โหลดไฟล์",
+                value=True,
+                key="dedup_auto_save",
+                help="เมื่อเปิด ระบบจะจดจำ invoice_number + ยอดเงินของไฟล์ที่กดดาวน์โหลดลง History Log ให้อัตโนมัติ",
+            )
+    with tg_c3:
+        if st.session_state.get("dedup_enabled", True):
+            _cnts = HISTORY_STORE.get_counts_by_module()
+            st.caption(
+                f"📜 **History Log ({HISTORY_STORE.backend_label}):** Service `{_cnts['service']:,}` | "
+                f"Parts `{_cnts['parts']:,}` | Sales `{_cnts['sales']:,}`"
+            )
+            if HISTORY_STORE.backend_error:
+                st.caption(f"⚠️ Postgres fallback: {HISTORY_STORE.backend_error}")
+        else:
+            st.caption("⚪ **โหมดปกติ (ปิดการเช็กซ้ำ):** ส่งออกเอกสารทั้งหมดในไฟล์")
 
 tab_aftersales, tab_sales = st.tabs([
     "🔧 ฝ่ายบริการหลังการขาย (Aftersales: 01S / 02S)",
@@ -3096,15 +3340,37 @@ with tab_aftersales:
             st.caption("ไฟล์ที่มีรายการแยกตามหมวด อะไหล่ P, ค่าแรง L, บริการ S (.xlsx หรือ .csv)")
             detail_file = st.file_uploader("เลือกไฟล์ DETAIL (.xlsx / .csv)", type=["xlsx", "xls", "csv"], key="detail_upload")
 
+        prev_svc_files, inc_changed_svc = render_dedup_controls("service", "งานบริการ (Service)")
+
         if header_file and detail_file:
             try:
+                now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 with st.spinner("กำลังแปลงข้อมูลและคำนวณดุลบัญชีอัตโนมัติ..."):
                     df_header, df_detail = load_and_validate_inputs(header_file, detail_file)
                     rows_to_write, summary_stats, preview_df = transform_to_autoline_data(
                         df_header, df_detail
                     )
+                    svc_batch_token = None
+                    svc_rec_result = None
+                    if st.session_state.get("dedup_enabled", True):
+                        svc_batch_token = get_module_batch_token("service", header_file, detail_file, prev_svc_files)
+                        hist_map_svc = HISTORY_STORE.get_module_map("service", exclude_batch_token=svc_batch_token)
+                        up_prev_svc = parse_previous_autoline_files(prev_svc_files)
+                        svc_rec_result = run_dedup_and_reconcile(
+                            rows_to_write, hist_map_svc, up_prev_svc, include_changed=inc_changed_svc
+                        )
+                        rows_to_write = svc_rec_result["kept_rows"]
+                        summary_stats, preview_df = recompute_aftersales_stats_and_preview(
+                            rows_to_write,
+                            preview_df,
+                            svc_rec_result["kept_keys"],
+                            split_rows_by_branch,
+                            cogs_gl=AUTOMATED_CONFIG.get("parts_cogs_gl_code", "51211006"),
+                        )
                     
                 st.success("✅ แปลงข้อมูลสำเร็จเรียบร้อย!")
+                if svc_rec_result is not None:
+                    render_reconcile_audit_panel("service", svc_rec_result, now_str, svc_batch_token)
                 
                 # KPI Dashboard
                 st.markdown("### 📊 สรุปตัวเลขและความสมดุลทางบัญชี (Balance Verification)")
@@ -3154,7 +3420,7 @@ with tab_aftersales:
                     key="af_dl_choice_radio"
                 )
 
-                now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                now_str_dl = now_str
 
                 by_branch = summary_stats.get("by_branch", {})
                 b1_data = by_branch.get("0001", {"rows": [], "total_documents": 0})
@@ -3184,7 +3450,8 @@ with tab_aftersales:
                                     file_name=f"Autoline_Import_AFTERSALE_BRANCH_{pfx}_{now_str}.xlsx",
                                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                     key=f"dl_af_dp_{pfx}",
-                                    use_container_width=True
+                                    use_container_width=True,
+                                    **get_download_log_kwargs("service", p_data["rows"], svc_batch_token),
                                 )
                             else:
                                 st.button(f"🏬 สาขา {pfx}\n(ไม่มีข้อมูล)", disabled=True, use_container_width=True, key=f"dis_af_dp_{pfx}")
@@ -3192,9 +3459,11 @@ with tab_aftersales:
                     if dp_excels:
                         import zipfile
                         dp_zip_buf = BytesIO()
+                        zip_svc_dp_rows = []
                         with zipfile.ZipFile(dp_zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                             for pfx, p_excel in dp_excels.items():
                                 zf.writestr(f"Autoline_Import_AFTERSALE_BRANCH_{pfx}_{now_str}.xlsx", p_excel.getvalue())
+                                zip_svc_dp_rows.extend(dp_af_branches[pfx]["rows"])
                         dp_zip_buf.seek(0)
                         with cols_dp[-1]:
                             st.download_button(
@@ -3203,7 +3472,8 @@ with tab_aftersales:
                                 file_name=f"Autoline_Import_AFTERSALE_DEALERPRO_5BRANCHES_{now_str}.zip",
                                 mime="application/zip",
                                 key="dl_af_dp_zip",
-                                use_container_width=True
+                                use_container_width=True,
+                                **get_download_log_kwargs("service", zip_svc_dp_rows, svc_batch_token),
                             )
                 elif af_dl_choice == "🏢 แยกตามสาขา Autoline (Branch 0001 & 0002)":
                     st.caption("โครงสร้าง Autoline AR/AP (ARI / ARC) แบ่งตามสาขาใน Autoline: สาขา 01, 03, 04, 05 เข้า **Branch 0001** และ สาขา 02 เข้า **Branch 0002**")
@@ -3221,7 +3491,8 @@ with tab_aftersales:
                                 file_name=f"Autoline_Import_AFTERSALE_BRANCH0001_{now_str}.xlsx",
                                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                 key="dl_af_b1",
-                                use_container_width=True
+                                use_container_width=True,
+                                **get_download_log_kwargs("service", b1_data["rows"], svc_batch_token),
                             )
                         else:
                             st.button("🏢 Branch 0001 (ไม่มีข้อมูล)", disabled=True, use_container_width=True, key="dis_af_b1")
@@ -3235,49 +3506,65 @@ with tab_aftersales:
                                 file_name=f"Autoline_Import_AFTERSALE_BRANCH0002_{now_str}.xlsx",
                                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                 key="dl_af_b2",
-                                use_container_width=True
+                                use_container_width=True,
+                                **get_download_log_kwargs("service", b2_data["rows"], svc_batch_token),
                             )
                         else:
                             st.button("🏢 Branch 0002 (ไม่มีข้อมูล)", disabled=True, use_container_width=True, key="dis_af_b2")
 
                     with col_dl3:
+                        if summary_stats["total_documents"] > 0:
+                            excel_all = generate_output_excel(template_path, rows_to_write)
+                            st.download_button(
+                                label=f"📦 โหลดรวมทุกสาขา ({b1_count + b2_count:,} ใบ)\n(All Combined)",
+                                data=excel_all,
+                                file_name=f"Autoline_Import_AFTERSALE_ALL_{now_str}.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                key="dl_af_all",
+                                use_container_width=True,
+                                **get_download_log_kwargs("service", rows_to_write, svc_batch_token),
+                            )
+                        else:
+                            st.button("📦 โหลดรวมทุกสาขา (ไม่มีข้อมูล)", disabled=True, use_container_width=True, key="dis_af_all")
+
+                    with col_dl4:
+                        if excel_b1 is not None or excel_b2 is not None:
+                            import zipfile
+                            zip_buf = BytesIO()
+                            zip_svc_ab_rows = []
+                            with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                                if excel_b1 is not None:
+                                    zf.writestr(f"Autoline_Import_AFTERSALE_BRANCH0001_{now_str}.xlsx", excel_b1.getvalue())
+                                    zip_svc_ab_rows.extend(b1_data["rows"])
+                                if excel_b2 is not None:
+                                    zf.writestr(f"Autoline_Import_AFTERSALE_BRANCH0002_{now_str}.xlsx", excel_b2.getvalue())
+                                    zip_svc_ab_rows.extend(b2_data["rows"])
+                            zip_buf.seek(0)
+                            st.download_button(
+                                label=f"🗂️ ดาวน์โหลด (ZIP)\n(รวมไฟล์แยก 0001 & 0002)",
+                                data=zip_buf,
+                                file_name=f"Autoline_Import_AFTERSALE_BRANCHES_{now_str}.zip",
+                                mime="application/zip",
+                                key="dl_af_zip",
+                                use_container_width=True,
+                                **get_download_log_kwargs("service", zip_svc_ab_rows, svc_batch_token),
+                            )
+                        else:
+                            st.button("🗂️ ดาวน์โหลด (ZIP) (ไม่มีข้อมูล)", disabled=True, use_container_width=True, key="dis_af_zip")
+                else:
+                    if summary_stats["total_documents"] > 0:
                         excel_all = generate_output_excel(template_path, rows_to_write)
                         st.download_button(
-                            label=f"📦 โหลดรวมทุกสาขา ({b1_count + b2_count:,} ใบ)\n(All Combined)",
+                            label=f"📦 ดาวน์โหลดรวมทุกสาขา ({summary_stats['total_documents']:,} ฉบับ)\n(Autoline_Import_AFTERSALE_ALL_{now_str}.xlsx)",
                             data=excel_all,
                             file_name=f"Autoline_Import_AFTERSALE_ALL_{now_str}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            key="dl_af_all",
-                            use_container_width=True
+                            key="dl_af_all_single",
+                            use_container_width=True,
+                            **get_download_log_kwargs("service", rows_to_write, svc_batch_token),
                         )
-
-                    with col_dl4:
-                        import zipfile
-                        zip_buf = BytesIO()
-                        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                            if excel_b1 is not None:
-                                zf.writestr(f"Autoline_Import_AFTERSALE_BRANCH0001_{now_str}.xlsx", excel_b1.getvalue())
-                            if excel_b2 is not None:
-                                zf.writestr(f"Autoline_Import_AFTERSALE_BRANCH0002_{now_str}.xlsx", excel_b2.getvalue())
-                        zip_buf.seek(0)
-                        st.download_button(
-                            label=f"🗂️ ดาวน์โหลด (ZIP)\n(รวมไฟล์แยก 0001 & 0002)",
-                            data=zip_buf,
-                            file_name=f"Autoline_Import_AFTERSALE_BRANCHES_{now_str}.zip",
-                            mime="application/zip",
-                            key="dl_af_zip",
-                            use_container_width=True
-                        )
-                else:
-                    excel_all = generate_output_excel(template_path, rows_to_write)
-                    st.download_button(
-                        label=f"📦 ดาวน์โหลดรวมทุกสาขา ({summary_stats['total_documents']:,} ฉบับ)\n(Autoline_Import_AFTERSALE_ALL_{now_str}.xlsx)",
-                        data=excel_all,
-                        file_name=f"Autoline_Import_AFTERSALE_ALL_{now_str}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key="dl_af_all_single",
-                        use_container_width=True
-                    )
+                    else:
+                        st.button("📦 ไม่มีเอกสารใหม่ให้ดาวน์โหลด", disabled=True, use_container_width=True, key="dis_af_all_single")
                     
                 # Table Preview
                 st.markdown("### 🔍 ตรวจสอบข้อมูลก่อนดาวน์โหลด (Data Preview)")
@@ -3299,28 +3586,30 @@ with tab_aftersales:
                     search_kw = st.text_input("ค้นหาเอกสาร (เลขที่บิล, ใบลดหนี้, เลขที่อ้างอิง, ชื่อลูกค้า หรือ Doc Code)", placeholder="เช่น 01SC26050001, ARC, HA0027, SINVOICV", key="af_search")
                 
                 display_df = preview_df
-                if af_dl_choice == "🏬 แยกตามสาขา DealerPro ทั้ง 5 (Branch 01, 02, 03, 04, 05)":
-                    if branch_filter_opt != "ทุกสาขา (All)":
-                        sel_pfx = branch_filter_opt.split()[1]
-                        display_df = display_df[display_df["Invoice"].astype(str).str.startswith(sel_pfx)]
-                else:
-                    if "Branch 0001" in branch_filter_opt:
-                        display_df = display_df[display_df["Branch"] == "0001"]
-                    elif "Branch 0002" in branch_filter_opt:
-                        display_df = display_df[display_df["Branch"] == "0002"]
+                if not display_df.empty:
+                    if af_dl_choice == "🏬 แยกตามสาขา DealerPro ทั้ง 5 (Branch 01, 02, 03, 04, 05)":
+                        if branch_filter_opt != "ทุกสาขา (All)":
+                            sel_pfx = branch_filter_opt.split()[1]
+                            display_df = display_df[display_df["Invoice"].astype(str).str.startswith(sel_pfx)]
+                    else:
+                        if "Branch 0001" in branch_filter_opt:
+                            display_df = display_df[display_df["Branch"] == "0001"]
+                        elif "Branch 0002" in branch_filter_opt:
+                            display_df = display_df[display_df["Branch"] == "0002"]
 
-                if search_kw.strip():
-                    kw = search_kw.strip().lower()
-                    mask = (
-                        display_df["Invoice"].astype(str).str.lower().str.contains(kw, na=False) |
-                        display_df["Narrative"].astype(str).str.lower().str.contains(kw, na=False) |
-                        display_df["Doc Code"].astype(str).str.lower().str.contains(kw, na=False) |
-                        display_df["Doc Seq"].astype(str).str.lower().str.contains(kw, na=False) |
-                        display_df["Row Type"].astype(str).str.lower().str.contains(kw, na=False)
-                    )
-                    display_df = display_df[mask]
-                    
-                st.dataframe(display_df, use_container_width=True, height=450)
+                    if search_kw.strip():
+                        kw = search_kw.strip().lower()
+                        mask = (
+                            display_df["Invoice"].astype(str).str.lower().str.contains(kw, na=False) |
+                            display_df["Narrative"].astype(str).str.lower().str.contains(kw, na=False) |
+                            display_df["Doc Code"].astype(str).str.lower().str.contains(kw, na=False) |
+                            display_df["Doc Seq"].astype(str).str.lower().str.contains(kw, na=False) |
+                            display_df["Row Type"].astype(str).str.lower().str.contains(kw, na=False)
+                        )
+                        display_df = display_df[mask]
+                    st.dataframe(display_df, use_container_width=True, height=450)
+                else:
+                    st.info("ไม่มีรายการใหม่ค้าง Export ในรอบนี้")
                 
             except Exception as e:
                 st.error(f"เกิดข้อผิดพลาดในการประมวลผล: {str(e)}")
@@ -3334,17 +3623,38 @@ with tab_aftersales:
         st.subheader("📦 อัปโหลดรายงานการขายอะไหล่ (Parts Sales Report)")
         st.caption("ไฟล์รายงานการขายอะไหล่ เช่น `AftersalePart2026.xlsx` (มีเลขที่เอกสาร 01P/01PC, รหัสลูกค้า, อะไหล่, จำนวน, ราคาขาย, ต้นทุน, VAT)")
         parts_file = st.file_uploader("เลือกไฟล์รายงานการขายอะไหล่ (.xlsx / .xls)", type=["xlsx", "xls"], key="parts_file_upload")
+        prev_parts_files, inc_changed_parts = render_dedup_controls("parts", "งานขายอะไหล่ (Parts)")
         
         if parts_file:
             try:
+                now_p_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 with st.spinner("กำลังแปลงข้อมูลขายอะไหล่และคำนวณดุลบัญชีอัตโนมัติ..."):
                     invoices_dict = parse_parts_sales_file(parts_file)
                     if not invoices_dict:
                         st.warning("⚠️ ไม่พบข้อมูลบิลขายอะไหล่ (01P / 01PC) ในไฟล์ที่อัปโหลด กรุณาตรวจสอบรูปแบบไฟล์")
                     else:
                         rows_parts, stats_parts, preview_parts = transform_parts_sales_to_autoline(invoices_dict)
+                        parts_batch_token = None
+                        parts_rec_result = None
+                        if st.session_state.get("dedup_enabled", True):
+                            parts_batch_token = get_module_batch_token("parts", parts_file, prev_parts_files)
+                            hist_map_parts = HISTORY_STORE.get_module_map("parts", exclude_batch_token=parts_batch_token)
+                            up_prev_parts = parse_previous_autoline_files(prev_parts_files)
+                            parts_rec_result = run_dedup_and_reconcile(
+                                rows_parts, hist_map_parts, up_prev_parts, include_changed=inc_changed_parts
+                            )
+                            rows_parts = parts_rec_result["kept_rows"]
+                            stats_parts, preview_parts = recompute_aftersales_stats_and_preview(
+                                rows_parts,
+                                preview_parts,
+                                parts_rec_result["kept_keys"],
+                                split_rows_by_branch,
+                                cogs_gl="51211006",
+                            )
                         
-                        st.success(f"✅ แปลงข้อมูลขายอะไหล่สำเร็จเรียบร้อย! พบเอกสารทั้งหมด {stats_parts['total_documents']:,} ฉบับ")
+                        st.success(f"✅ แปลงข้อมูลขายอะไหล่สำเร็จเรียบร้อย! พบเอกสารที่จะ Export {stats_parts['total_documents']:,} ฉบับ")
+                        if parts_rec_result is not None:
+                            render_reconcile_audit_panel("parts", parts_rec_result, now_p_str, parts_batch_token)
                         
                         # KPI Dashboard
                         st.markdown("### 📊 สรุปตัวเลขและความสมดุลทางบัญชี (Balance Verification)")
@@ -3393,7 +3703,7 @@ with tab_aftersales:
                             key="parts_dl_choice_radio"
                         )
 
-                        now_p_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                        now_p_str_dl = now_p_str
 
                         by_branch_parts = stats_parts.get("by_branch", {})
                         pb1_data = by_branch_parts.get("0001", {"rows": [], "total_documents": 0})
@@ -3423,7 +3733,8 @@ with tab_aftersales:
                                             file_name=f"Autoline_Import_PARTS_BRANCH_{pfx}_{now_p_str}.xlsx",
                                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                             key=f"dl_parts_dp_{pfx}",
-                                            use_container_width=True
+                                            use_container_width=True,
+                                            **get_download_log_kwargs("parts", p_data["rows"], parts_batch_token),
                                         )
                                     else:
                                         st.button(f"🏬 สาขา {pfx}\n(ไม่มีข้อมูล)", disabled=True, use_container_width=True, key=f"dis_parts_dp_{pfx}")
@@ -3431,9 +3742,11 @@ with tab_aftersales:
                             if dp_parts_excels:
                                 import zipfile
                                 dp_parts_zip_buf = BytesIO()
+                                zip_p_dp_rows = []
                                 with zipfile.ZipFile(dp_parts_zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                                     for pfx, p_excel in dp_parts_excels.items():
                                         zf.writestr(f"Autoline_Import_PARTS_BRANCH_{pfx}_{now_p_str}.xlsx", p_excel.getvalue())
+                                        zip_p_dp_rows.extend(dp_parts_branches[pfx]["rows"])
                                 dp_parts_zip_buf.seek(0)
                                 with cols_pdp[-1]:
                                     st.download_button(
@@ -3442,7 +3755,8 @@ with tab_aftersales:
                                         file_name=f"Autoline_Import_PARTS_DEALERPRO_5BRANCHES_{now_p_str}.zip",
                                         mime="application/zip",
                                         key="dl_parts_dp_zip",
-                                        use_container_width=True
+                                        use_container_width=True,
+                                        **get_download_log_kwargs("parts", zip_p_dp_rows, parts_batch_token),
                                     )
                         elif parts_dl_choice == "🏢 แยกตามสาขา Autoline (Branch 0001 & 0002)":
                             st.caption("โครงสร้าง Autoline AR Journal Import แบ่งตามสาขา: สาขา 01, 03, 04, 05 เข้า **Branch 0001** และ สาขา 02 เข้า **Branch 0002**")
@@ -3460,7 +3774,8 @@ with tab_aftersales:
                                         file_name=f"Autoline_Import_PARTS_BRANCH0001_{now_p_str}.xlsx",
                                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                         key="dl_parts_b1",
-                                        use_container_width=True
+                                        use_container_width=True,
+                                        **get_download_log_kwargs("parts", pb1_data["rows"], parts_batch_token),
                                     )
                                 else:
                                     st.button("🏢 Branch 0001 (ไม่มีข้อมูล)", disabled=True, use_container_width=True, key="dis_parts_b1")
@@ -3474,49 +3789,65 @@ with tab_aftersales:
                                         file_name=f"Autoline_Import_PARTS_BRANCH0002_{now_p_str}.xlsx",
                                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                         key="dl_parts_b2",
-                                        use_container_width=True
+                                        use_container_width=True,
+                                        **get_download_log_kwargs("parts", pb2_data["rows"], parts_batch_token),
                                     )
                                 else:
                                     st.button("🏢 Branch 0002 (ไม่มีข้อมูล)", disabled=True, use_container_width=True, key="dis_parts_b2")
 
                             with col_pdl3:
+                                if stats_parts["total_documents"] > 0:
+                                    excel_parts_output = generate_output_excel(template_path, rows_parts)
+                                    st.download_button(
+                                        label=f"📦 โหลดรวมทุกสาขา ({pb1_count + pb2_count:,} ใบ)\n(All Combined)",
+                                        data=excel_parts_output,
+                                        file_name=f"Autoline_Import_PARTS_ALL_{now_p_str}.xlsx",
+                                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                        key="dl_parts_all",
+                                        use_container_width=True,
+                                        **get_download_log_kwargs("parts", rows_parts, parts_batch_token),
+                                    )
+                                else:
+                                    st.button("📦 โหลดรวมทุกสาขา (ไม่มีข้อมูล)", disabled=True, use_container_width=True, key="dis_parts_all")
+
+                            with col_pdl4:
+                                if excel_pb1 is not None or excel_pb2 is not None:
+                                    import zipfile
+                                    pzip_buf = BytesIO()
+                                    zip_p_ab_rows = []
+                                    with zipfile.ZipFile(pzip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                                        if excel_pb1 is not None:
+                                            zf.writestr(f"Autoline_Import_PARTS_BRANCH0001_{now_p_str}.xlsx", excel_pb1.getvalue())
+                                            zip_p_ab_rows.extend(pb1_data["rows"])
+                                        if excel_pb2 is not None:
+                                            zf.writestr(f"Autoline_Import_PARTS_BRANCH0002_{now_p_str}.xlsx", excel_pb2.getvalue())
+                                            zip_p_ab_rows.extend(pb2_data["rows"])
+                                    pzip_buf.seek(0)
+                                    st.download_button(
+                                        label=f"🗂️ ดาวน์โหลด (ZIP)\n(รวมไฟล์แยก 0001 & 0002)",
+                                        data=pzip_buf,
+                                        file_name=f"Autoline_Import_PARTS_BRANCHES_{now_p_str}.zip",
+                                        mime="application/zip",
+                                        key="dl_parts_zip",
+                                        use_container_width=True,
+                                        **get_download_log_kwargs("parts", zip_p_ab_rows, parts_batch_token),
+                                    )
+                                else:
+                                    st.button("🗂️ ดาวน์โหลด (ZIP) (ไม่มีข้อมูล)", disabled=True, use_container_width=True, key="dis_parts_zip")
+                        else:
+                            if stats_parts["total_documents"] > 0:
                                 excel_parts_output = generate_output_excel(template_path, rows_parts)
                                 st.download_button(
-                                    label=f"📦 โหลดรวมทุกสาขา ({pb1_count + pb2_count:,} ใบ)\n(All Combined)",
+                                    label=f"📦 ดาวน์โหลดรวมทุกสาขา ({stats_parts['total_documents']:,} ฉบับ)\n(Autoline_Import_PARTS_ALL_{now_p_str}.xlsx)",
                                     data=excel_parts_output,
                                     file_name=f"Autoline_Import_PARTS_ALL_{now_p_str}.xlsx",
                                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                    key="dl_parts_all",
-                                    use_container_width=True
+                                    key="dl_parts_all_single",
+                                    use_container_width=True,
+                                    **get_download_log_kwargs("parts", rows_parts, parts_batch_token),
                                 )
-
-                            with col_pdl4:
-                                import zipfile
-                                pzip_buf = BytesIO()
-                                with zipfile.ZipFile(pzip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                                    if excel_pb1 is not None:
-                                        zf.writestr(f"Autoline_Import_PARTS_BRANCH0001_{now_p_str}.xlsx", excel_pb1.getvalue())
-                                    if excel_pb2 is not None:
-                                        zf.writestr(f"Autoline_Import_PARTS_BRANCH0002_{now_p_str}.xlsx", excel_pb2.getvalue())
-                                pzip_buf.seek(0)
-                                st.download_button(
-                                    label=f"🗂️ ดาวน์โหลด (ZIP)\n(รวมไฟล์แยก 0001 & 0002)",
-                                    data=pzip_buf,
-                                    file_name=f"Autoline_Import_PARTS_BRANCHES_{now_p_str}.zip",
-                                    mime="application/zip",
-                                    key="dl_parts_zip",
-                                    use_container_width=True
-                                )
-                        else:
-                            excel_parts_output = generate_output_excel(template_path, rows_parts)
-                            st.download_button(
-                                label=f"📦 ดาวน์โหลดรวมทุกสาขา ({stats_parts['total_documents']:,} ฉบับ)\n(Autoline_Import_PARTS_ALL_{now_p_str}.xlsx)",
-                                data=excel_parts_output,
-                                file_name=f"Autoline_Import_PARTS_ALL_{now_p_str}.xlsx",
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                key="dl_parts_all_single",
-                                use_container_width=True
-                            )
+                            else:
+                                st.button("📦 ไม่มีเอกสารใหม่ให้ดาวน์โหลด", disabled=True, use_container_width=True, key="dis_parts_all_single")
 
                         # Data Preview
                         st.markdown("### 🔍 ตรวจสอบข้อมูลรายการขายอะไหล่ (Parts Data Preview)")
@@ -3542,28 +3873,30 @@ with tab_aftersales:
                             )
 
                         display_parts_df = preview_parts.copy()
-                        if parts_dl_choice == "🏬 แยกตามสาขา DealerPro ทั้ง 5 (Branch 01, 02, 03, 04, 05)":
-                            if parts_branch_filter != "ทุกสาขา (All)":
-                                sel_p_pfx = parts_branch_filter.split()[1]
-                                display_parts_df = display_parts_df[display_parts_df["Invoice"].astype(str).str.startswith(sel_p_pfx)]
-                        else:
-                            if "Branch 0001" in parts_branch_filter:
-                                display_parts_df = display_parts_df[display_parts_df["Branch"] == "0001"]
-                            elif "Branch 0002" in parts_branch_filter:
-                                display_parts_df = display_parts_df[display_parts_df["Branch"] == "0002"]
+                        if not display_parts_df.empty:
+                            if parts_dl_choice == "🏬 แยกตามสาขา DealerPro ทั้ง 5 (Branch 01, 02, 03, 04, 05)":
+                                if parts_branch_filter != "ทุกสาขา (All)":
+                                    sel_p_pfx = parts_branch_filter.split()[1]
+                                    display_parts_df = display_parts_df[display_parts_df["Invoice"].astype(str).str.startswith(sel_p_pfx)]
+                            else:
+                                if "Branch 0001" in parts_branch_filter:
+                                    display_parts_df = display_parts_df[display_parts_df["Branch"] == "0001"]
+                                elif "Branch 0002" in parts_branch_filter:
+                                    display_parts_df = display_parts_df[display_parts_df["Branch"] == "0002"]
 
-                        if parts_search_kw.strip():
-                            pkw = parts_search_kw.strip().lower()
-                            pmask = (
-                                display_parts_df["Invoice"].astype(str).str.lower().str.contains(pkw, na=False) |
-                                display_parts_df["Narrative"].astype(str).str.lower().str.contains(pkw, na=False) |
-                                display_parts_df["Subaccount"].astype(str).str.lower().str.contains(pkw, na=False) |
-                                display_parts_df["GL Code"].astype(str).str.lower().str.contains(pkw, na=False) |
-                                display_parts_df["Row Type"].astype(str).str.lower().str.contains(pkw, na=False)
-                            )
-                            display_parts_df = display_parts_df[pmask]
-                            
-                        st.dataframe(display_parts_df, use_container_width=True, height=450)
+                            if parts_search_kw.strip():
+                                pkw = parts_search_kw.strip().lower()
+                                pmask = (
+                                    display_parts_df["Invoice"].astype(str).str.lower().str.contains(pkw, na=False) |
+                                    display_parts_df["Narrative"].astype(str).str.lower().str.contains(pkw, na=False) |
+                                    display_parts_df["Subaccount"].astype(str).str.lower().str.contains(pkw, na=False) |
+                                    display_parts_df["GL Code"].astype(str).str.lower().str.contains(pkw, na=False) |
+                                    display_parts_df["Row Type"].astype(str).str.lower().str.contains(pkw, na=False)
+                                )
+                                display_parts_df = display_parts_df[pmask]
+                            st.dataframe(display_parts_df, use_container_width=True, height=450)
+                        else:
+                            st.info("ไม่มีรายการใหม่ค้าง Export ในรอบนี้")
             except Exception as e:
                 st.error(f"เกิดข้อผิดพลาดในการประมวลผลขายอะไหล่: {str(e)}")
                 import traceback
@@ -3708,11 +4041,14 @@ with tab_sales:
         "CAR_SALE_CREDIT": {"subaccount": sales_subacc_finance, "rev_dept": sales_dept}
     }
     
+    prev_sales_files, inc_changed_sales = render_dedup_controls("sales", "ฝ่ายขาย (Vehicle Sales)")
+
     # -------------------------------------------------------------------------
     # 4. PROCESSING LOGIC
     # -------------------------------------------------------------------------
     if vat_files and gl_file:
         try:
+            now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             with st.spinner("กำลังประมวลผลข้อมูลฝ่ายขาย แมปต้นทุน และจัดหมวดหมู่อัตโนมัติ..."):
                 df_vat_sales = load_sales_vat_report(vat_files)
                 
@@ -3804,8 +4140,25 @@ with tab_sales:
                     vin_to_stk_map=vin_to_stk_sales,
                     stk_to_vin_map=stk_to_vin_sales
                 )
+                sales_batch_token = None
+                sales_rec_result = None
+                if st.session_state.get("dedup_enabled", True):
+                    sales_batch_token = get_module_batch_token(
+                        "sales", vat_files, gl_file, stock_file, cost_file, prev_sales_files
+                    )
+                    hist_map_sales = HISTORY_STORE.get_module_map("sales", exclude_batch_token=sales_batch_token)
+                    up_prev_sales = parse_previous_autoline_files(prev_sales_files)
+                    sales_rec_result = run_dedup_and_reconcile(
+                        rows_sales, hist_map_sales, up_prev_sales, include_changed=inc_changed_sales
+                    )
+                    rows_sales = sales_rec_result["kept_rows"]
+                    stats_sales, preview_sales = recompute_sales_stats_and_preview(
+                        rows_sales, sales_rec_result["kept_blk_indices"], stats_sales, preview_sales
+                    )
                 
             st.success("✅ ประมวลผลข้อมูลฝ่ายขายสำเร็จเรียบร้อย!")
+            if sales_rec_result is not None:
+                render_reconcile_audit_panel("sales", sales_rec_result, now_str, sales_batch_token)
             
             # -----------------------------------------------------------------
             # 5. KPI SUMMARY METRICS
@@ -3855,7 +4208,7 @@ with tab_sales:
             ])
             st.dataframe(cat_df, use_container_width=True, hide_index=True)
             
-            now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            now_str_sales_dl = now_str
             
             # -----------------------------------------------------------------
             # 6. MISSING DATA TRACKER / AUDIT REPORT
@@ -3955,7 +4308,8 @@ with tab_sales:
                                 file_name=f"Autoline_Import_SALES_BRANCH_{pfx}_{now_str}.xlsx",
                                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                 key=f"dl_sales_dp_{pfx}",
-                                use_container_width=True
+                                use_container_width=True,
+                                **get_download_log_kwargs("sales", p_data["rows"], sales_batch_token),
                             )
                         else:
                             st.button(f"🏬 สาขา {pfx}\n(ไม่มีข้อมูล)", disabled=True, use_container_width=True, key=f"dis_sales_dp_{pfx}")
@@ -3963,9 +4317,11 @@ with tab_sales:
                 if dp_excels:
                     import zipfile
                     dp_zip_buf = BytesIO()
+                    zip_sales_dp_rows = []
                     with zipfile.ZipFile(dp_zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                         for pfx, p_excel in dp_excels.items():
                             zf.writestr(f"Autoline_Import_SALES_BRANCH_{pfx}_{now_str}.xlsx", p_excel.getvalue())
+                            zip_sales_dp_rows.extend(dp_sales_branches[pfx]["rows"])
                     dp_zip_buf.seek(0)
                     with cols_dp[-1]:
                         st.download_button(
@@ -3974,7 +4330,8 @@ with tab_sales:
                             file_name=f"Autoline_Import_SALES_DEALERPRO_5BRANCHES_{now_str}.zip",
                             mime="application/zip",
                             key="dl_sales_dp_zip",
-                            use_container_width=True
+                            use_container_width=True,
+                            **get_download_log_kwargs("sales", zip_sales_dp_rows, sales_batch_token),
                         )
 
             # OPTION 1: SEPARATED BY INVOICE TYPE (0XD / 0XWG / 0XDN)
@@ -4000,7 +4357,8 @@ with tab_sales:
                             file_name=f"Autoline_Import_SALES_0XD_{now_str}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             key="dl_sales_0xd_btn",
-                            use_container_width=True
+                            use_container_width=True,
+                            **get_download_log_kwargs("sales", dt_0xd["rows"], sales_batch_token),
                         )
                     else:
                         st.warning("ไม่พบเอกสารกลุ่ม 0XD")
@@ -4021,7 +4379,8 @@ with tab_sales:
                             file_name=f"Autoline_Import_SALES_0XWG_{now_str}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             key="dl_sales_0xwg_btn",
-                            use_container_width=True
+                            use_container_width=True,
+                            **get_download_log_kwargs("sales", dt_0xwg["rows"], sales_batch_token),
                         )
                     else:
                         st.warning("ไม่พบเอกสารกลุ่ม 0XWG")
@@ -4042,7 +4401,8 @@ with tab_sales:
                             file_name=f"Autoline_Import_SALES_0XDN_{now_str}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             key="dl_sales_0xdn_btn",
-                            use_container_width=True
+                            use_container_width=True,
+                            **get_download_log_kwargs("sales", dt_0xdn["rows"], sales_batch_token),
                         )
                     else:
                         st.warning("ไม่พบเอกสารกลุ่ม 0XDN")
@@ -4050,20 +4410,25 @@ with tab_sales:
                 if any([dt_0xd, dt_0xwg, dt_0xdn]):
                     import zipfile
                     zip_dt_buffer = BytesIO()
+                    zip_dt_rows = []
                     with zipfile.ZipFile(zip_dt_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
                         if dt_0xd:
                             zf.writestr(f"Autoline_Import_SALES_0XD_{now_str}.xlsx", excel_0xd.getvalue())
+                            zip_dt_rows.extend(dt_0xd["rows"])
                         if dt_0xwg:
                             zf.writestr(f"Autoline_Import_SALES_0XWG_{now_str}.xlsx", excel_0xwg.getvalue())
+                            zip_dt_rows.extend(dt_0xwg["rows"])
                         if dt_0xdn:
                             zf.writestr(f"Autoline_Import_SALES_0XDN_{now_str}.xlsx", excel_0xdn.getvalue())
+                            zip_dt_rows.extend(dt_0xdn["rows"])
                     zip_dt_buffer.seek(0)
                     st.download_button(
                         label=f"📦 ดาวน์โหลดรวมทุกประเภทบิล (0XD + 0XWG + 0XDN ใน ZIP เดียว)",
                         data=zip_dt_buffer,
                         file_name=f"Autoline_Import_SALES_BY_DOC_TYPE_{now_str}.zip",
                         mime="application/zip",
-                        key="dl_sales_dt_zip_btn"
+                        key="dl_sales_dt_zip_btn",
+                        **get_download_log_kwargs("sales", zip_dt_rows, sales_batch_token),
                     )
 
             # OPTION: DEDICATED DN DOWNLOAD
@@ -4088,7 +4453,8 @@ with tab_sales:
                             file_name=f"Autoline_Import_SALES_0XDN_ALL_{now_str}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             key="dl_sales_0xdn_only_btn",
-                            use_container_width=True
+                            use_container_width=True,
+                            **get_download_log_kwargs("sales", dt_0xdn["rows"], sales_batch_token),
                         )
                         
                     st.markdown("##### หรือดาวน์โหลด DN แยกตามสาขา DealerPro ทั้ง 5:")
@@ -4107,7 +4473,8 @@ with tab_sales:
                                     file_name=f"Autoline_Import_SALES_0XDN_BRANCH_{b_code}_{now_str}.xlsx",
                                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                     key=f"dl_dn_b_{b_code}",
-                                    use_container_width=True
+                                    use_container_width=True,
+                                    **get_download_log_kwargs("sales", b_info["rows"], sales_batch_token),
                                 )
                             else:
                                 st.button(f"🏬 DN สาขา {b_code}\n(ไม่มีข้อมูล)", disabled=True, use_container_width=True, key=f"dis_dn_b_{b_code}")
@@ -4115,9 +4482,11 @@ with tab_sales:
                     if dn_branch_excels:
                         import zipfile
                         dn_zip_buf = BytesIO()
+                        zip_dn_rows = []
                         with zipfile.ZipFile(dn_zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                             for b_c, b_ex in dn_branch_excels.items():
                                 zf.writestr(f"Autoline_Import_SALES_0XDN_BRANCH_{b_c}_{now_str}.xlsx", b_ex.getvalue())
+                                zip_dn_rows.extend(dp_dn_branches[b_c]["rows"])
                         dn_zip_buf.seek(0)
                         with cols_dp_dn[5]:
                             st.download_button(
@@ -4126,7 +4495,8 @@ with tab_sales:
                                 file_name=f"Autoline_Import_SALES_0XDN_5BRANCHES_{now_str}.zip",
                                 mime="application/zip",
                                 key="dl_dn_zip_btn",
-                                use_container_width=True
+                                use_container_width=True,
+                                **get_download_log_kwargs("sales", zip_dn_rows, sales_batch_token),
                             )
                 else:
                     st.warning("ไม่พบเอกสารประเภท DN ในไฟล์บัญชีแยกประเภท")
@@ -4140,15 +4510,19 @@ with tab_sales:
                     f"- ยอดเดบิตรวม: **{stats_sales['total_debit']:,.2f}** ฿\n"
                     f"- ต้นทุนรถยนต์รวม: **{stats_sales['total_vehicle_cost']:,.2f}** ฿ ({stats_sales['matched_cost_count']} คัน)"
                 )
-                excel_combined = generate_output_excel(template_path, rows_sales)
-                st.download_button(
-                    label=f"⬇️ ดาวน์โหลด Autoline_Import_SALES_ALL_COMBINED_{now_str}.xlsx ({stats_sales['total_invoices']:,} ฉบับ)",
-                    data=excel_combined,
-                    file_name=f"Autoline_Import_SALES_ALL_COMBINED_{now_str}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="dl_sales_all_combined_btn",
-                    use_container_width=True
-                )
+                if stats_sales["total_invoices"] > 0:
+                    excel_combined = generate_output_excel(template_path, rows_sales)
+                    st.download_button(
+                        label=f"⬇️ ดาวน์โหลด Autoline_Import_SALES_ALL_COMBINED_{now_str}.xlsx ({stats_sales['total_invoices']:,} ฉบับ)",
+                        data=excel_combined,
+                        file_name=f"Autoline_Import_SALES_ALL_COMBINED_{now_str}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="dl_sales_all_combined_btn",
+                        use_container_width=True,
+                        **get_download_log_kwargs("sales", rows_sales, sales_batch_token),
+                    )
+                else:
+                    st.button("📦 ไม่มีเอกสารใหม่ให้ดาวน์โหลด", disabled=True, use_container_width=True, key="dis_sales_all_combined_btn")
 
             # OPTION 3: SEPARATED BY BRANCH
             else:
@@ -4167,14 +4541,17 @@ with tab_sales:
                                 file_name=f"Autoline_Import_SALES_BRANCH{b_code}_{now_str}.xlsx",
                                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                 key=f"dl_branch_{b_code}",
-                                use_container_width=True
+                                use_container_width=True,
+                                **get_download_log_kwargs("sales", b_data["rows"], sales_batch_token),
                             )
                             
                     import zipfile
                     zip_buffer = BytesIO()
+                    zip_ab_sales_rows = []
                     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
                         for b_code, b_excel in branch_excels.items():
                             zf.writestr(f"Autoline_Import_SALES_BRANCH{b_code}_{now_str}.xlsx", b_excel.getvalue())
+                            zip_ab_sales_rows.extend(by_branch[b_code]["rows"])
                     zip_buffer.seek(0)
                     
                     with col_btns[-1]:
@@ -4184,11 +4561,12 @@ with tab_sales:
                             file_name=f"Autoline_Import_SALES_ALL_BRANCHES_{now_str}.zip",
                             mime="application/zip",
                             key="dl_sales_zip",
-                            use_container_width=True
+                            use_container_width=True,
+                            **get_download_log_kwargs("sales", zip_ab_sales_rows, sales_batch_token),
                         )
-                else:
-                    b_code = list(by_branch.keys())[0] if by_branch else "0001"
-                    b_data = by_branch.get(b_code, {"rows": rows_sales, "total_invoices": stats_sales['total_invoices']})
+                elif len(by_branch) == 1:
+                    b_code = list(by_branch.keys())[0]
+                    b_data = by_branch[b_code]
                     b_name = "สำนักงานใหญ่" if b_code == "0001" else ("เกษตรนวมินทร์" if b_code == "0002" else f"สาขา {b_code}")
                     excel_sales_output = generate_output_excel(template_path, b_data["rows"])
                     st.download_button(
@@ -4197,8 +4575,11 @@ with tab_sales:
                         file_name=f"Autoline_Import_SALES_BRANCH{b_code}_{now_str}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         key=f"dl_branch_{b_code}_single",
-                        use_container_width=True
+                        use_container_width=True,
+                        **get_download_log_kwargs("sales", b_data["rows"], sales_batch_token),
                     )
+                else:
+                    st.button("📦 ไม่มีเอกสารใหม่ให้ดาวน์โหลด", disabled=True, use_container_width=True, key="dis_branch_single_empty")
                     
             # -----------------------------------------------------------------
             # 8. DATA PREVIEW TABLE WITH SEARCH & FILTERS
@@ -4225,28 +4606,30 @@ with tab_sales:
                 )
                 
             display_sales_df = preview_sales.copy()
-            if sel_branch != "ทุกสาขา (All Branches)":
-                b_target = sel_branch.split()[1]
-                display_sales_df = display_sales_df[display_sales_df["Branch"] == b_target]
-                
-            if sel_group.startswith("กลุ่ม 0XD"):
-                display_sales_df = display_sales_df[display_sales_df["Invoice"].astype(str).str.contains(r'^\d{2}D', regex=True)]
-            elif sel_group.startswith("กลุ่ม 0XWG"):
-                display_sales_df = display_sales_df[display_sales_df["Invoice"].astype(str).str.contains(r'^\d{2}WG', regex=True)]
-                
-            if search_sales_kw.strip():
-                skw = search_sales_kw.strip().lower()
-                smask = (
-                    display_sales_df["Invoice"].astype(str).str.lower().str.contains(skw, na=False) |
-                    display_sales_df["Customer"].astype(str).str.lower().str.contains(skw, na=False) |
-                    display_sales_df["Category"].astype(str).str.lower().str.contains(skw, na=False) |
-                    display_sales_df["Subaccount"].astype(str).str.lower().str.contains(skw, na=False) |
-                    display_sales_df["Stock No"].astype(str).str.lower().str.contains(skw, na=False) |
-                    display_sales_df["VIN"].astype(str).str.lower().str.contains(skw, na=False)
-                )
-                display_sales_df = display_sales_df[smask]
-                
-            st.dataframe(display_sales_df, use_container_width=True, height=450)
+            if not display_sales_df.empty:
+                if sel_branch != "ทุกสาขา (All Branches)":
+                    b_target = sel_branch.split()[1]
+                    display_sales_df = display_sales_df[display_sales_df["Branch"] == b_target]
+                    
+                if sel_group.startswith("กลุ่ม 0XD"):
+                    display_sales_df = display_sales_df[display_sales_df["Invoice"].astype(str).str.contains(r'^\d{2}D', regex=True)]
+                elif sel_group.startswith("กลุ่ม 0XWG"):
+                    display_sales_df = display_sales_df[display_sales_df["Invoice"].astype(str).str.contains(r'^\d{2}WG', regex=True)]
+                    
+                if search_sales_kw.strip():
+                    skw = search_sales_kw.strip().lower()
+                    smask = (
+                        display_sales_df["Invoice"].astype(str).str.lower().str.contains(skw, na=False) |
+                        display_sales_df["Customer"].astype(str).str.lower().str.contains(skw, na=False) |
+                        display_sales_df["Category"].astype(str).str.lower().str.contains(skw, na=False) |
+                        display_sales_df["Subaccount"].astype(str).str.lower().str.contains(skw, na=False) |
+                        display_sales_df["Stock No"].astype(str).str.lower().str.contains(skw, na=False) |
+                        display_sales_df["VIN"].astype(str).str.lower().str.contains(skw, na=False)
+                    )
+                    display_sales_df = display_sales_df[smask]
+                st.dataframe(display_sales_df, use_container_width=True, height=450)
+            else:
+                st.info("ไม่มีรายการใหม่ค้าง Export ในรอบนี้")
             
         except Exception as e:
             st.error(f"เกิดข้อผิดพลาดในการประมวลผลฝ่ายขาย: {str(e)}")
