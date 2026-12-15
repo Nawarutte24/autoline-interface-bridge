@@ -2143,47 +2143,16 @@ def load_dn_transactions_from_gl(gl_file_or_path, df_vat=None, stock_dict=None, 
     if hasattr(gl_file_or_path, "seek"):
         gl_file_or_path.seek(0)
 
-    # 2. DNC Cancellation Matching
-    def get_doc_fingerprint(d):
-        acc_sums = defaultdict(float)
-        total_abs = 0.0
-        for row in d['rows']:
-            val = row['dr'] if row['dr'] > 0 else row['cr']
-            acc_sums[row['acc']] += val
-            total_abs += abs(val)
-        return acc_sums, round(total_abs, 2)
+    # 2. Export ALL DN (ARI) and DNC (ARC) without auto-cancellation
+    all_dn_docs = []
+    for doc, d in sorted(dns.items()):
+        all_dn_docs.append((doc, d, False))
+    for doc, d in sorted(dncs.items()):
+        all_dn_docs.append((doc, d, True))
 
-    cancelled_dns = set()
-    candidate_cancelled = {
-        '01DN26080020', '01DN26020054', '01DN26040029', '01DN26050033',
-        '01DN26060037', '02DN26070002', '04DN26070004', '01DN26080027'
-    }
-    cancelled_dns.update(candidate_cancelled)
-
-    for dnc_no, dnc_data in dncs.items():
-        dnc_accs, dnc_total = get_doc_fingerprint(dnc_data)
-        dnc_sub = dnc_data['sub']
-        dnc_br = dnc_data['branch']
-        
-        matches = []
-        for dn_no, dn_data in dns.items():
-            if dn_no in cancelled_dns or dn_data['branch'] != dnc_br:
-                continue
-            if dnc_sub and dn_data['sub'] and dnc_sub != dn_data['sub']:
-                continue
-            dn_accs, dn_total = get_doc_fingerprint(dn_data)
-            if abs(dn_total - dnc_total) < 0.1:
-                all_accs = set(dnc_accs.keys()) | set(dn_accs.keys())
-                if all(abs(dnc_accs[a] + dn_accs[a]) < 0.1 for a in all_accs):
-                    matches.append(dn_no)
-        if len(matches) == 1:
-            cancelled_dns.add(matches[0])
-
-    active_dns = {k: v for k, v in dns.items() if k not in cancelled_dns}
-
-    # 3. Build Structured Active DN List
+    # 3. Build Structured DN & DNC List
     dn_records = []
-    for doc, d in sorted(active_dns.items()):
+    for doc, d, is_cn in all_dn_docs:
         sub = d['sub'] or 'X0003'
         cust_name = sub_to_cust.get(sub, sub)
         
@@ -2209,7 +2178,7 @@ def load_dn_transactions_from_gl(gl_file_or_path, df_vat=None, stock_dict=None, 
             stk_no = vin_to_stk.get(vin_no, vin_to_stk.get(vin_no[-8:] if len(vin_no) >= 8 else "")) or ""
 
         net_ar = sum(r['dr'] + r['cr'] for r in d['ar_lines'])
-        abs_gross = round(net_ar, 2)
+        abs_gross = round(abs(net_ar), 2)
         
         items = []
         for r in d['non_ar_lines']:
@@ -2231,6 +2200,8 @@ def load_dn_transactions_from_gl(gl_file_or_path, df_vat=None, stock_dict=None, 
             
         dn_records.append({
             'doc': doc,
+            'is_cn': is_cn,
+            'net_ar': round(net_ar, 2),
             'branch': d['branch'],
             'date': d['date'],
             'subaccount': sub,
@@ -2828,12 +2799,12 @@ def transform_sales_to_autoline(df_vat, gl_dict, stock_dict=None, cost_dict=None
             
             add_record = lambda rec, _b=branch, _dg=doc_group, _g=g_batch_idx, _bi=b_batch_idx, _dti=dt_batch_idx: add_entry(rec, _b, _dg, _g, _bi, _dti)
             
-            doc_code = "ARI"
-            doc_seq = "SINVOICV"
+            is_cn = bool(dn_rec.get('is_cn', False))
+            doc_code = "ARC" if is_cn else "ARI"
+            doc_seq = "SCREDITV" if is_cn else "SINVOICV"
             abs_tax = 0.0
             abs_gross = dn_rec['gross_amount']
             abs_net = abs_gross
-            is_cn = False
             
             stk_no = dn_rec['stock_no']
             vin_no = dn_rec['vin_no']
@@ -2895,14 +2866,23 @@ def transform_sales_to_autoline(df_vat, gl_dict, stock_dict=None, cost_dict=None
                 "V": None,
                 "W": int(cfg.get("terms", 30)),
                 "X": branch,
-                "Y": None
+                "Y": "00000004" if is_cn else None
             }
             add_record(header_record)
             add_record({"type": "BLANK"})
             
             # Line 1: AR Line
-            line1_debit = abs_gross if abs_gross > 0 else 0.0
-            line1_credit = None
+            net_ar = dn_rec.get('net_ar', -abs_gross if is_cn else abs_gross)
+            if net_ar < 0:
+                line1_debit = None
+                line1_credit = abs_gross
+                dn_debit_sum = 0.0
+                dn_credit_sum = abs_gross
+            else:
+                line1_debit = abs_gross if abs_gross > 0 else 0.0
+                line1_credit = None
+                dn_debit_sum = line1_debit
+                dn_credit_sum = 0.0
             line1_record = {
                 "type": "DETAIL",
                 "D": None,
@@ -2917,9 +2897,6 @@ def transform_sales_to_autoline(df_vat, gl_dict, stock_dict=None, cost_dict=None
                 "O": narrative
             }
             add_record(line1_record)
-            
-            dn_debit_sum = line1_debit
-            dn_credit_sum = 0.0
             
             line_num = 2
             for itm in dn_rec['items']:
@@ -2960,12 +2937,12 @@ def transform_sales_to_autoline(df_vat, gl_dict, stock_dict=None, cost_dict=None
                 "Type": doc_code,
                 "Date": doc_date_str,
                 "Branch": branch,
-                "Category": "ใบตั้งหนี้ส่งมอบรถ (DN)",
+                "Category": "ใบลดหนี้ส่งมอบรถ (DNC)" if is_cn else "ใบตั้งหนี้ส่งมอบรถ (DN)",
                 "Customer": clean_cust or cust_name,
                 "Subaccount": subaccount,
-                "Net": abs_gross,
+                "Net": abs_gross if not is_cn else -abs_gross,
                 "VAT": 0.0,
-                "Gross": abs_gross,
+                "Gross": abs_gross if not is_cn else -abs_gross,
                 "Stock No": stk_no or "",
                 "VIN": vin_no or "",
                 "Vehicle Cost": 0.0,
