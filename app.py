@@ -1462,6 +1462,7 @@ def transform_parts_sales_to_autoline(invoices_dict, config=None):
 # =============================================================================
 DEFAULT_SALES_CONFIG = {
     "subaccount_default": "X0003",
+    "subaccount_dn": "X0011",
     "subaccount_finance": "ARCODE FINANCE",
     "branch_default": "0001",
     "currency": "THB",
@@ -1485,7 +1486,7 @@ DEFAULT_SALES_CONFIG = {
             "ar_dept": "0000",
             "rev_gl": "21931104",     # เงินรับล่วงหน้าค่าจองก่อน Vat
             "rev_dept": "0000",
-            "subaccount": "X0003"
+            "subaccount": "X0010"
         },
         "RED_PLATE": {
             "name": "มัดจำป้ายแดง",
@@ -1493,7 +1494,7 @@ DEFAULT_SALES_CONFIG = {
             "ar_dept": "0000",
             "rev_gl": "21931003",     # มัดจำป้ายแดงก่อน Vat
             "rev_dept": "0000",
-            "subaccount": "X0003"
+            "subaccount": "X0007"
         },
         "REGISTRATION": {
             "name": "รายได้ค่าจดทะเบียน",
@@ -1501,7 +1502,7 @@ DEFAULT_SALES_CONFIG = {
             "ar_dept": "0000",
             "rev_gl": "49121004",     # รายได้ค่าจด/ค่าดำเนินการก่อน Vat
             "rev_dept": "2002",
-            "subaccount": "X0003"
+            "subaccount": "X0009"
         },
         "ACCESSORIES": {
             "name": "รายได้ค่าอุปกรณ์ตกแต่งต่างๆ",
@@ -1509,7 +1510,7 @@ DEFAULT_SALES_CONFIG = {
             "ar_dept": "0000",
             "rev_gl": "41111003",     # รายได้ค่าอุปกรณ์ต่างๆก่อน Vat
             "rev_dept": "2002",
-            "subaccount": "X0003"
+            "subaccount": "X0008"
         },
         "FEE": {
             "name": "รายได้ค่าธรรมเนียม",
@@ -2478,7 +2479,8 @@ def transform_sales_to_autoline(df_vat, gl_dict, stock_dict=None, cost_dict=None
                             "line_narrative": narrative
                         })
                     split_lines_done = True
-                    subaccount = "X0003"
+                    primary_cat = ordered_cats[0]
+                    subaccount = cfg["categories"].get(primary_cat, cfg["categories"]["ACCESSORIES"]).get("subaccount", "X0008")
                     matched_corp = resolve_unified_arcode(dealerpro_code=None, customer_name=cust_name, context="sale", default_override=None)
                     if matched_corp and matched_corp != "X0003":
                         subaccount = matched_corp
@@ -2810,7 +2812,12 @@ def transform_sales_to_autoline(df_vat, gl_dict, stock_dict=None, cost_dict=None
             vin_no = dn_rec['vin_no']
             cust_name = dn_rec['customer_name']
             clean_cust = clean_customer_name(cust_name)
-            subaccount = dn_rec['subaccount']
+            raw_dn_sub = dn_rec['subaccount']
+            matched_dn_corp = resolve_unified_arcode(dealerpro_code=raw_dn_sub, customer_name=cust_name, context="sale", default_override=None)
+            if matched_dn_corp and matched_dn_corp != "X0003":
+                subaccount = matched_dn_corp
+            else:
+                subaccount = cfg.get("subaccount_dn", "X0011")
             doc_date_str = dn_rec['date']
             dn_date_obj = None
             if doc_date_str:
@@ -4004,21 +4011,27 @@ with tab_sales:
     with st.expander("⚙️ ตั้งค่า Fixed Values สำหรับฝ่ายขาย (Sales Settings)", expanded=False):
         cfg_col1, cfg_col2, cfg_col3 = st.columns(3)
         with cfg_col1:
-            sales_subacc_default = st.text_input("Subaccount ลูกค้าทั่วไป (Default)", value="X0003")
+            sales_subacc_default = st.text_input("Subaccount ลูกค้าซื้อสด / ค่าดำเนินการ (Default)", value="X0003")
+            sales_subacc_red_plate = st.text_input("Subaccount มัดจำป้ายแดง (D, DC)", value="X0007")
+            sales_subacc_acc = st.text_input("Subaccount อุปกรณ์ตกแต่ง (D, DC)", value="X0008")
             veh_cogs_gl = st.text_input("GL Code ต้นทุนรถ (Vehicle COGS)", value="51111012")
-            veh_inv_gl = st.text_input("GL Code สินค้าคงเหลือ (Inventory)", value="11511111")
         with cfg_col2:
+            sales_subacc_reg = st.text_input("Subaccount ค่าจดทะเบียน (D, DC)", value="X0009")
+            sales_subacc_deposit = st.text_input("Subaccount เงินจองรถยนต์ (D, DC)", value="X0010")
+            sales_subacc_dn = st.text_input("Subaccount ค่าใช้จ่ายวันส่งมอบ (DN, DNC)", value="X0011")
+            veh_inv_gl = st.text_input("GL Code สินค้าคงเหลือ (Inventory)", value="11511111")
+        with cfg_col3:
             sales_subacc_finance = st.text_input("Subaccount สถาบันการเงิน (Finance Default)", value="ARCODE FINANCE")
+            sales_dept = st.text_input("รหัสแผนกฝ่ายขาย (Sales Department)", value="2002")
             veh_cogs_dept = st.text_input("Department ต้นทุนรถ", value="2002")
             veh_inv_dept = st.text_input("Department สินค้าคงเหลือ", value="0000")
-        with cfg_col3:
-            sales_dept = st.text_input("รหัสแผนกฝ่ายขาย (Sales Department)", value="2002")
             veh_mfg = st.text_input("MANUFACT (ยี่ห้อ)", value="JEEP")
             veh_model = st.text_input("MODEL (รุ่น)", value="JEEP-G6")
             veh_saletype = st.text_input("SALETYPE (ประเภทการขาย)", value="TRADE")
             
     sales_config_override = {
         "subaccount_default": sales_subacc_default,
+        "subaccount_dn": sales_subacc_dn,
         "subaccount_finance": sales_subacc_finance,
         "vehicle_cogs_gl": int(veh_cogs_gl) if str(veh_cogs_gl).isdigit() else 51111012,
         "vehicle_cogs_dept": veh_cogs_dept,
@@ -4031,10 +4044,11 @@ with tab_sales:
         "vehicle_inv_model": veh_model,
     }
     sales_config_override["categories"] = {
-        "DEPOSIT": {"subaccount": sales_subacc_default},
-        "RED_PLATE": {"subaccount": sales_subacc_default},
-        "REGISTRATION": {"subaccount": sales_subacc_default, "rev_dept": sales_dept},
-        "ACCESSORIES": {"subaccount": sales_subacc_default, "rev_dept": sales_dept},
+        "DEPOSIT": {"subaccount": sales_subacc_deposit},
+        "RED_PLATE": {"subaccount": sales_subacc_red_plate},
+        "REGISTRATION": {"subaccount": sales_subacc_reg, "rev_dept": sales_dept},
+        "ACCESSORIES": {"subaccount": sales_subacc_acc, "rev_dept": sales_dept},
+        "FEE": {"subaccount": sales_subacc_default, "rev_dept": sales_dept},
         "COMM_FINANCE": {"subaccount": sales_subacc_finance, "rev_dept": sales_dept},
         "CAR_SALE_CASH": {"subaccount": sales_subacc_default, "rev_dept": sales_dept},
         "CAR_SALE_CREDIT": {"subaccount": sales_subacc_finance, "rev_dept": sales_dept}
